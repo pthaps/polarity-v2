@@ -46,34 +46,72 @@ export function getGeminiApiKey(): string {
 export const DEFAULT_GEMINI_MODEL =
   process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
 
+/** Max time for a single Gemini request. */
+const REQUEST_TIMEOUT_MS = 25_000;
+/** Don't start another attempt with less than this left in the budget. */
+const MIN_ATTEMPT_MS = 3_000;
+
+export type GeminiOptions = {
+  /** Absolute time (Date.now() ms) by which this call must be finished, retries included. */
+  deadline?: number;
+};
+
+export class GeminiBudgetError extends Error {
+  constructor() {
+    super("Gemini time budget exhausted");
+    this.name = "GeminiBudgetError";
+  }
+}
+
 async function generateWithModel(
   apiKey: string,
   modelName: string,
-  prompt: string
+  prompt: string,
+  timeoutMs: number
 ): Promise<string> {
   const genAI = new GoogleGenerativeAI(apiKey);
-  const model = genAI.getGenerativeModel({ model: modelName });
+  const model = genAI.getGenerativeModel({ model: modelName }, { timeout: timeoutMs });
   const result = await model.generateContent(prompt);
   return extractResponseText(result);
 }
 
-export async function generateGeminiText(prompt: string): Promise<string> {
+/** Only these mean "this model name doesn't exist for us", the one case where trying another model helps. */
+const MODEL_NOT_FOUND = /\[404 |is not found|not supported for generateContent/i;
+/** Overload / rate-limit errors worth a short retry. Timeouts are deliberately NOT retried (double cost). */
+const RETRYABLE = /\[429 |\[503 |RESOURCE_EXHAUSTED|UNAVAILABLE|overloaded/i;
+
+/**
+ * Single retry layer for Gemini (callers must not wrap this in their own retry loop).
+ *
+ * Cost/time guarantees:
+ *  - each request is aborted after 25s (or sooner if the overall `deadline` is closer);
+ *  - rate-limit/overload errors get at most two short jittered retries (~2s, ~4s);
+ *  - timeouts are never retried, and fallback models are only tried when the model name itself is invalid;
+ *  - nothing starts once the overall deadline is within 3s.
+ * Note: aborting is client-side only, so Google may still bill a request that we stopped waiting for.
+ */
+export async function generateGeminiText(prompt: string, opts: GeminiOptions = {}): Promise<string> {
   const apiKey = getGeminiApiKey();
   const primary = DEFAULT_GEMINI_MODEL;
   const maxRetries = 3;
+  const deadline = opts.deadline ?? Date.now() + 60_000;
   let lastErr: unknown;
+
+  const remaining = () => deadline - Date.now();
 
   async function attempt(modelName: string): Promise<string> {
     let err: unknown;
     for (let i = 0; i < maxRetries; i++) {
+      if (remaining() < MIN_ATTEMPT_MS) throw err ?? new GeminiBudgetError();
       try {
-        return await generateWithModel(apiKey, modelName, prompt);
+        return await generateWithModel(apiKey, modelName, prompt, Math.min(REQUEST_TIMEOUT_MS, remaining()));
       } catch (e) {
         err = e;
         const msg = e instanceof Error ? e.message : String(e);
-        const is429 = /429|RESOURCE_EXHAUSTED|quota/i.test(msg);
-        if (is429 && i < maxRetries - 1) {
-          await new Promise((r) => setTimeout(r, 45000 + i * 10000));
+        if (RETRYABLE.test(msg) && i < maxRetries - 1) {
+          const delay = 1500 * (i + 1) + Math.floor(Math.random() * 500) + i * 500;
+          if (remaining() - delay < MIN_ATTEMPT_MS) throw e;
+          await new Promise((r) => setTimeout(r, delay));
           continue;
         }
         throw e;
@@ -87,12 +125,9 @@ export async function generateGeminiText(prompt: string): Promise<string> {
   } catch (e) {
     lastErr = e;
     const msg = e instanceof Error ? e.message : String(e);
-    const tryFallback = /404|not found|not supported|INVALID_ARGUMENT|400|model/i.test(
-      msg
-    );
-    if (tryFallback) {
+    if (MODEL_NOT_FOUND.test(msg)) {
       for (const name of FALLBACK_MODELS) {
-        if (name === primary) continue;
+        if (name === primary || remaining() < MIN_ATTEMPT_MS) continue;
         try {
           return await attempt(name);
         } catch (e2) {

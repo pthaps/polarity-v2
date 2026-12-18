@@ -5,6 +5,7 @@ import { AGENTS } from "@/lib/agents";
 import { supabase } from "@/lib/supabase";
 import { getCacheKey, getCached, setCached } from "@/lib/analysisCache";
 import { generateGeminiText } from "@/lib/gemini";
+import { checkRateLimit, LIMITS } from "@/lib/rateLimit";
 import {
   blendReliabilityAndHorizontal,
   findOutletByUrl,
@@ -12,19 +13,30 @@ import {
   type AdFontesRow,
 } from "@/lib/adFontesCsv";
 
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
 const MAX_BODY = 3500;
+/** Whole check must finish inside this budget (maxDuration is 60s; leave room to respond). */
+const PIPELINE_BUDGET_MS = 50_000;
+const AGENT_UNAVAILABLE = "Analysis temporarily unavailable — please try again.";
 
-// Stagger requests to avoid hitting rate limits
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// Input limits (fetch-news already caps article text at 50,000 chars)
+const MAX_INPUT = { url: 2048, title: 1000, description: 2000, body: 50_000 };
 
-async function searchTavily(query: string): Promise<Array<{ title: string; url: string; content: string }>> {
+// Cap Tavily spend per check: at most this many claims get a live search
+const MAX_TAVILY_CLAIMS = 5;
+const TAVILY_TIMEOUT_MS = 8000;
+
+async function searchTavily(query: string, deadline: number): Promise<Array<{ title: string; url: string; content: string }>> {
   const key = process.env.TAVILY_API_KEY;
   if (!key) return [];
   try {
     const res = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Authorization": `Bearer ${key}` },
-      body: JSON.stringify({ api_key: key, query, max_results: 1, search_depth: "basic" }),
+      body: JSON.stringify({ api_key: key, query, max_results: 2, search_depth: "basic" }),
+      signal: AbortSignal.timeout(Math.max(1000, Math.min(TAVILY_TIMEOUT_MS, deadline - Date.now()))),
     });
     if (!res.ok) {
       console.error("[Tavily] HTTP error", res.status, await res.text());
@@ -39,22 +51,23 @@ async function searchTavily(query: string): Promise<Array<{ title: string; url: 
   }
 }
 
-async function enrichWithTavilySources(text: string): Promise<string> {
+async function enrichWithTavilySources(text: string, deadline: number): Promise<string> {
   if (!process.env.TAVILY_API_KEY) return text;
   const parts = text.split(/(?=^CLAIM:)/im);
+  let searched = 0;
   const enriched = await Promise.all(
     parts.map(async (part) => {
       if (!/^CLAIM:/im.test(part)) return part;
       const claimMatch = part.match(/^CLAIM:\s*(.+?)(?=\nVERDICT:|$)/im);
       if (!claimMatch) return part;
+      if (searched >= MAX_TAVILY_CLAIMS) return part;
+      searched++;
       const claim = claimMatch[1].trim();
 
-      // Extract source names the AI suggested so we can search "[source] [claim]"
-      const sourceNames = [...part.matchAll(/^SOURCE:\s*([^|]+)/gim)].map((m) => m[1].trim()).filter(Boolean);
-
-      // Search once per source name for targeted results, fall back to plain claim search
-      const queries = sourceNames.length ? sourceNames.map((s) => `${s} ${claim}`) : [claim];
-      const allResults = (await Promise.all(queries.map(searchTavily))).flat();
+      // One search per claim (not one per suggested source): lead with the first source the AI named
+      const firstSource = part.match(/^SOURCE:\s*([^|]+)/im)?.[1]?.trim();
+      const query = firstSource ? `${firstSource} ${claim}` : claim;
+      const allResults = await searchTavily(query, deadline);
 
       // Deduplicate by URL
       const seen = new Set<string>();
@@ -115,25 +128,17 @@ function parseHorizontalEstimate(text: string): number | null {
   return Math.min(42, Math.max(-42, parseInt(m[1], 10)));
 }
 
-async function runAgentWithRetry(index: number, news: { title: string; description: string; body: string }) {
+async function runAgentWithRetry(index: number, news: { title: string; description: string; body: string }, deadline: number) {
   const agent = AGENTS[index];
   const prompt = buildAgentPrompt(index, news);
 
-  let raw = "";
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      raw = await generateGeminiText(prompt);
-      break;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const is429 = /429|quota|RESOURCE_EXHAUSTED/i.test(msg);
-      if (is429 && attempt < 2) {
-        await sleep(3000 * (attempt + 1)); // 3s, then 6s
-        continue;
-      }
-      raw = `Analysis temporarily unavailable — please try again.`;
-      break;
-    }
+  // generateGeminiText already retries rate-limit/overload errors; don't stack another retry loop here.
+  let raw: string;
+  try {
+    raw = await generateGeminiText(prompt, { deadline });
+  } catch (e) {
+    console.error(`[analyze] agent ${agent.id} failed`, e instanceof Error ? e.message : e);
+    raw = AGENT_UNAVAILABLE;
   }
 
   const { text, summary, score, keywords } = parseSummaryAndScore(raw);
@@ -151,17 +156,35 @@ async function runAgentWithRetry(index: number, news: { title: string; descripti
 
 export async function POST(request: NextRequest) {
   try {
+    const limited = checkRateLimit(request, LIMITS.analyze);
+    if (limited) return limited;
+
     const parsed = await readJsonBody<{
       url: string;
       title: string;
       description: string;
       body: string;
-    }>(request);
+    }>(request, { maxChars: 200_000 });
     if (!parsed.ok) return parsed.response;
     const { url, title, description, body: newsBody } = parsed.data;
 
+    for (const [name, value] of Object.entries({ url, title, description, body: newsBody })) {
+      if (value !== undefined && value !== null && typeof value !== "string") {
+        return jsonError(`${name} must be a string`, 400, { code: "BAD_REQUEST" });
+      }
+    }
     if (!newsBody?.trim()) {
       return jsonError("Article body is required", 400, { code: "BAD_REQUEST" });
+    }
+    if (
+      newsBody.length > MAX_INPUT.body ||
+      (url?.length ?? 0) > MAX_INPUT.url ||
+      (title?.length ?? 0) > MAX_INPUT.title ||
+      (description?.length ?? 0) > MAX_INPUT.description
+    ) {
+      return jsonError("Article is too long. Paste a shorter excerpt (up to 50,000 characters).", 413, {
+        code: "PAYLOAD_TOO_LARGE",
+      });
     }
     if (!process.env.GEMINI_API_KEY) {
       return jsonError("GEMINI_API_KEY is not set", 500, { code: "NO_GEMINI_KEY" });
@@ -179,9 +202,12 @@ export async function POST(request: NextRequest) {
     }
 
     const pipelineT0 = Date.now();
+    const deadline = pipelineT0 + PIPELINE_BUDGET_MS;
+    // Agents get most of the budget, but must leave time for the synthesis + Tavily stage.
+    const agentsDeadline = pipelineT0 + Math.round(PIPELINE_BUDGET_MS * 0.65);
     // Run all agents in parallel (no stagger)
     const agentResults = await Promise.all(
-      AGENTS.map((_, i) => runAgentWithRetry(i, news))
+      AGENTS.map((_, i) => runAgentWithRetry(i, news, agentsDeadline))
     );
     const parallelAgentsMs = Date.now() - pipelineT0;
 
@@ -210,9 +236,9 @@ FINAL_SUMMARY: (2-3 sentences)`;
     const fcIndex = agentResults.findIndex((r) => r.agentId === "factchecker");
     const synthT0 = Date.now();
     const [finalText] = await Promise.all([
-      generateGeminiText(finalPrompt).catch(() => ""),
+      generateGeminiText(finalPrompt, { deadline }).catch(() => ""),
       fcIndex !== -1
-        ? enrichWithTavilySources(agentResults[fcIndex].text).then((t) => { agentResults[fcIndex].text = t; })
+        ? enrichWithTavilySources(agentResults[fcIndex].text, deadline).then((t) => { agentResults[fcIndex].text = t; })
         : Promise.resolve(),
     ]);
     const synthesisAndTavilyMs = Date.now() - synthT0;
@@ -283,7 +309,10 @@ FINAL_SUMMARY: (2-3 sentences)`;
         ? { name: outletRow.newsSource, verticalRank: outletRow.verticalRank, horizontalRank: outletRow.horizontalRank }
         : null,
     };
-    setCached(cacheKey, result);
+    // Never cache a degraded result, or one bad Gemini moment sticks for an hour.
+    if (!agentResults.some((r) => r.text.startsWith(AGENT_UNAVAILABLE))) {
+      setCached(cacheKey, result);
+    }
     return NextResponse.json(result);
 
   } catch (e) {
