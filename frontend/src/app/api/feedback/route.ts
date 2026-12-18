@@ -3,12 +3,16 @@ import { appendFeedbackCsv } from "@/lib/feedbackCsv";
 import { supabase } from "@/lib/supabase";
 import { readJsonBody } from "@/lib/readJsonBody";
 import { jsonError, logRouteError } from "@/lib/apiErrors";
+import { checkRateLimit, LIMITS } from "@/lib/rateLimit";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
   try {
-    const parsed = await readJsonBody<Record<string, unknown>>(request);
+    const limited = checkRateLimit(request, LIMITS.feedback);
+    if (limited) return limited;
+
+    const parsed = await readJsonBody<Record<string, unknown>>(request, { maxChars: 30_000 });
     if (!parsed.ok) return parsed.response;
     const o = parsed.data;
     const rating = o.rating;

@@ -1,5 +1,7 @@
 import { getCacheSize, clearExpired } from "@/lib/analysisCache";
 
+export const dynamic = "force-dynamic";
+
 export async function GET() {
   const expiredCleared = clearExpired();
   const cacheSize = getCacheSize();
@@ -12,10 +14,11 @@ export async function GET() {
       entries: cacheSize,
       expiredCleared,
     },
+    // Reports whether each service is configured (true/false only; no key values).
     services: {
-      gemini: true,
-      tavily: true,
-      supabase: true,
-    }
+      gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      tavily: Boolean(process.env.TAVILY_API_KEY?.trim()),
+      supabase: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_KEY),
+    },
   });
 }

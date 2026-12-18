@@ -25,7 +25,11 @@ export async function GET() {
     const totalFeedback = feedbackRes.count ?? feedbackRows.length;
     const positiveCount = feedbackRows.filter((r) => r.rating === "yes").length;
     const positiveRate = totalFeedback > 0 ? Math.round((positiveCount / totalFeedback) * 100) : null;
-    const recentAnalyses = recentRes.data ?? [];
+    // This endpoint is public: strip query strings/fragments so private tokens in analyzed URLs never leak.
+    const recentAnalyses = (recentRes.data ?? []).map((r) => ({
+      ...r,
+      url: typeof r.url === "string" ? r.url.split(/[?#]/)[0] : r.url,
+    }));
 
     return NextResponse.json({ totalAnalyses, totalFeedback, positiveRate, recentAnalyses });
   } catch (e) {

@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { readJsonBody } from "@/lib/readJsonBody";
 import { jsonError, logRouteError } from "@/lib/apiErrors";
 import { extractArticleFromUrl } from "@/lib/fetchArticleHtml";
+import { checkRateLimit, LIMITS } from "@/lib/rateLimit";
+import { isUnsafeUrlError } from "@/lib/urlSafety";
 import { generateGeminiText } from "@/lib/gemini";
 import {
   blendReliabilityAndHorizontal,
@@ -61,9 +63,13 @@ function parseExtensionResponse(text: string): {
 }
 
 export async function POST(request: NextRequest) {
+  const limited = checkRateLimit(request, LIMITS.extensionAnalyze, corsHeaders);
+  if (limited) return limited;
+
   const parsed = await readJsonBody<{ url?: string }>(request, {
     invalidJsonHeaders: corsHeaders,
     invalidJsonMessage: 'Invalid JSON body. Send { "url": "https://..." }',
+    maxChars: 10_000,
   });
   if (!parsed.ok) return parsed.response;
   const body = parsed.data;
@@ -86,6 +92,12 @@ export async function POST(request: NextRequest) {
     try {
       article = await extractArticleFromUrl(url);
     } catch (e) {
+      if (isUnsafeUrlError(e)) {
+        return jsonError("That link can't be analyzed. Use a public article URL.", 400, {
+          code: "BLOCKED_URL",
+          headers: corsHeaders,
+        });
+      }
       const msg = e instanceof Error ? e.message : "fetch failed";
       logRouteError("extension-analyze", e);
       return jsonError(`Could not fetch article: ${msg}`, 502, {
